@@ -40,13 +40,27 @@ jobs:
             TMessagesProj/jni/third_party/libsrtp \
             TMessagesProj/jni/third_party/sframe
 
-      - name: Prepare Android tools
+            - name: Prepare Android tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build meson pkg-config make nasm golang-go
-          sdkmanager "ndk;$NDK_VERSION"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          sudo apt-get install -y cmake ninja-build meson pkg-config make nasm golang-go unzip curl
+
+          SDK_ROOT="$HOME/Android/Sdk"
+          mkdir -p "$SDK_ROOT/ndk"
+
+          curl -fL --retry 3 https://dl.google.com/android/repository/android-ndk-r27c-linux.zip -o /tmp/ndk.zip
+
+          echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  /tmp/ndk.zip" | sha1sum -c -
+
+          unzip -q /tmp/ndk.zip -d "$SDK_ROOT/ndk"
+          mv "$SDK_ROOT/ndk/android-ndk-r27c" "$SDK_ROOT/ndk/$NDK_VERSION"
+
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+          cat "$SDK_ROOT/ndk/$NDK_VERSION/source.properties"
+          echo "ANDROID NDK READY"
 
       - name: Build media dependencies
         working-directory: telegram/TMessagesProj/jni/prebuild
