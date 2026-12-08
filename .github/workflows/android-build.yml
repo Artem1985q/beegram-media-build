@@ -1,0 +1,115 @@
+name: BEEGRAM Android Media Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+
+    env:
+      ABIS: arm64-v8a
+      JOBS: 2
+      API: 21
+      NDK_VERSION: 27.2.12479018
+
+    steps:
+      - name: Get Telegram sources
+        run: |
+          git init telegram
+          cd telegram
+          git remote add origin https://github.com/TelegramMessenger/Telegram-Android.git
+          git fetch --depth 1 origin 7606ec2c479e52973bb7f6bee76ce30dfa925370
+          git checkout FETCH_HEAD
+
+          git submodule update --init --depth 1 \
+            TMessagesProj/jni/tgcalls \
+            TMessagesProj/jni/voip/webrtc \
+            TMessagesProj/jni/third_party/boringssl \
+            TMessagesProj/jni/third_party/xiph/opus \
+            TMessagesProj/jni/third_party/absl \
+            TMessagesProj/jni/third_party/libyuv \
+            TMessagesProj/jni/third_party/openh264 \
+            TMessagesProj/jni/third_party/libvpx \
+            TMessagesProj/jni/third_party/dav1d \
+            TMessagesProj/jni/third_party/ffmpeg \
+            TMessagesProj/jni/third_party/libsrtp \
+            TMessagesProj/jni/third_party/sframe
+
+      - name: Prepare Android tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build meson pkg-config make nasm golang-go
+          sdkmanager "ndk;$NDK_VERSION"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build media dependencies
+        working-directory: telegram/TMessagesProj/jni/prebuild
+        run: |
+          for lib in boringssl openh264 opus libvpx dav1d ffmpeg; do
+            bash "build_${lib}.sh"
+          done
+
+      - name: Configure media engine
+        working-directory: telegram/TMessagesProj/jni
+        run: |
+          awk '/^add_library\(tde2e STATIC IMPORTED\)/ {exit} {print}' CMakeLists.txt > CMakeLists.media
+
+          cat >> CMakeLists.media <<'CMAKE'
+
+          include(${CMAKE_HOME_DIRECTORY}/voip/CMakeLists.txt)
+
+          target_link_libraries(tgcalls PUBLIC
+              webrtc_absl
+              yuv
+              tgcalls_tp
+              rnnoise
+              openh264
+              libopus
+              libvpx
+              libdav1d
+              avcodec
+              avformat
+              avutil
+              swscale
+              swresample
+              ssl
+              crypto
+          )
+          CMAKE
+
+          mv CMakeLists.media CMakeLists.txt
+
+          cmake -S . -B bee-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+
+      - name: Compile media engine
+        working-directory: telegram/TMessagesProj/jni
+        run: |
+          cmake --build bee-build --target tgcalls --parallel 2
+
+      - name: Collect compiled libraries
+        working-directory: telegram/TMessagesProj/jni
+        run: |
+          mkdir -p media-output
+          cp bee-build/libtgcalls.a media-output/
+          find bee-build -name '*.a' -exec cp --parents {} media-output/ \;
+          cp -r prebuild/lib/arm64-v8a media-output/
+          cp -r prebuild/include media-output/
+
+      - name: Save build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-media-arm64
+          path: telegram/TMessagesProj/jni/media-output/
+          retention-days: 3
+          if-no-files-found: error
