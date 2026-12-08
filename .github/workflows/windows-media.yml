@@ -41,21 +41,49 @@ jobs:
           ninja --version
           python --version
 
+      - name: Initialize required CMake submodule
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git -C TBuild/tdesktop submodule update --init --recursive -- cmake
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "CMake submodule initialization failed"
+          }
+
+          $expected = "1a83ea88ff3efcbad4cb6dd723126e8ebe7c1879"
+          $actual = (git -C TBuild/tdesktop/cmake rev-parse HEAD).Trim()
+
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {
+              throw "Unexpected CMake revision"
+          }
+
+          $required = "TBuild/tdesktop/cmake/external/angle/qt.cmake"
+
+          if (!(Test-Path $required -PathType Leaf)) {
+              throw "Required CMake file not found"
+          }
+
+          Write-Host "CMAKE REVISION OK: $actual"
+          Write-Host "CMAKE SUBMODULE OK"
+
       - name: Build original media dependencies
         run: |
           set Platform=x64
           python TBuild\tdesktop\Telegram\build\prepare\prepare.py silent patches msys64 python jom zlib mozjpeg openssl3 opus gas-preprocessor dav1d openh264 libvpx nv-codec-headers ffmpeg tg_owt
+          if errorlevel 1 exit /b 1
 
       - name: Verify Windows WebRTC
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $root = "TBuild/Libraries/win64"
           $owt = "$root/tg_owt"
           $expected = "a9aea5d1b0bb02a9646941906d671186e9b8bace"
 
           $actual = (git -C $owt rev-parse HEAD).Trim()
 
-          if ($actual -ne $expected) {
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {
               throw "Unexpected tg_owt revision"
           }
 
@@ -67,6 +95,7 @@ jobs:
 
           foreach ($lib in $libs) {
               Write-Host "$($lib.FullName) : $($lib.Length)"
+
               if ($lib.Length -eq 0) {
                   throw "Empty library"
               }
