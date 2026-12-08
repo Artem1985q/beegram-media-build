@@ -15,6 +15,7 @@ jobs:
       JOBS: 2
       API: 21
       NDK_VERSION: 27.2.12479018
+
     steps:
       - name: Get Telegram sources
         run: |
@@ -51,7 +52,9 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           cat "$SDK_ROOT/ndk/$NDK_VERSION/source.properties"
-          echo "ANDROID NDK READY"
+          test -f "$SDK_ROOT/ndk/$NDK_VERSION/sources/android/cpufeatures/cpu-features.h"
+          test -f "$SDK_ROOT/ndk/$NDK_VERSION/sources/android/cpufeatures/cpu-features.c"
+          echo "ANDROID NDK AND CPU FEATURES READY"
 
       - name: Build media dependencies
         working-directory: telegram/TMessagesProj/jni/prebuild
@@ -64,21 +67,60 @@ jobs:
         working-directory: telegram/TMessagesProj/jni
         run: |
           awk '/^add_library\(tde2e STATIC IMPORTED\)/ {exit} {print}' CMakeLists.txt > CMakeLists.media
+
           cat >> CMakeLists.media <<'CMAKE'
+
           include(${CMAKE_HOME_DIRECTORY}/voip/CMakeLists.txt)
+
+          set(CPUFEATURES_DIR "$ENV{ANDROID_NDK_HOME}/sources/android/cpufeatures")
+
+          add_library(bee_cpufeatures STATIC
+              "${CPUFEATURES_DIR}/cpu-features.c"
+          )
+
+          target_include_directories(bee_cpufeatures PUBLIC
+              "${CPUFEATURES_DIR}"
+          )
+
+          set_target_properties(bee_cpufeatures PROPERTIES
+              POSITION_INDEPENDENT_CODE ON
+          )
+
           target_link_libraries(tgcalls PUBLIC
-              webrtc_absl yuv tgcalls_tp rnnoise openh264
-              libopus libvpx libdav1d avcodec avformat
-              avutil swscale swresample ssl crypto
+              bee_cpufeatures
+              webrtc_absl
+              yuv
+              tgcalls_tp
+              rnnoise
+              openh264
+              libopus
+              libvpx
+              libdav1d
+              avcodec
+              avformat
+              avutil
+              swscale
+              swresample
+              ssl
+              crypto
           )
           CMAKE
+
           mv CMakeLists.media CMakeLists.txt
+
           cmake -S . -B bee-build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-21 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+
+      - name: Verify CPU features fix
+        working-directory: telegram/TMessagesProj/jni
+        run: |
+          cmake --build bee-build --target bee_cpufeatures --parallel 2
+          cmake --build bee-build --target CMakeFiles/tgcalls.dir/voip/webrtc/rtc_base/cpu_info.cc.o --parallel 2
+          echo "CPU FEATURES CHECK PASSED"
 
       - name: Compile media engine
         working-directory: telegram/TMessagesProj/jni
