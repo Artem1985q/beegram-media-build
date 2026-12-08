@@ -1,0 +1,147 @@
+name: BEEGRAM Windows Qt
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-qt:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Get pinned original sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Initialize CMake sources
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git config --global core.longpaths true
+          git config --global user.name "BEEGRAM Build"
+          git config --global user.email "build@example.invalid"
+
+          git -C TBuild/tdesktop submodule update --init --recursive -- cmake
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "CMake initialization failed"
+          }
+
+          $rev = (git -C TBuild/tdesktop/cmake rev-parse HEAD).Trim()
+
+          if ($rev -ne "1a83ea88ff3efcbad4cb6dd723126e8ebe7c1879") {
+              throw "Unexpected CMake revision"
+          }
+
+          if (!(Test-Path "TBuild/tdesktop/cmake/external/angle/qt.cmake")) {
+              throw "Required Qt CMake file missing"
+          }
+
+          Write-Host "CMAKE SOURCES OK"
+
+      - name: Restore previously built dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-webrtc-x64
+          run-id: 47992603242
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Verify Qt prerequisites
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "TBuild/Libraries/win64"
+
+          $required = @(
+              "zlib/zlib.h",
+              "zlib/Debug/libzsd.lib",
+              "zlib/Release/libzs.lib",
+              "mozjpeg/jpeglib.h",
+              "mozjpeg/Debug/jpeg-static.lib",
+              "mozjpeg/Release/jpeg-static.lib"
+          )
+
+          foreach ($file in $required) {
+              if (!(Test-Path "$root/$file" -PathType Leaf)) {
+                  throw "Missing Qt prerequisite: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          Write-Host "EXISTING DEPENDENCIES OK"
+
+      - name: Prepare additional original dependencies
+        shell: cmd
+        run: |
+          set Platform=x64
+          python TBuild\tdesktop\Telegram\build\prepare\prepare.py silent patches msys64 python jom libwebp liblcms2 qt6_windows7 tg_angle
+          if errorlevel 1 exit /b 1
+
+      - name: Build original Qt 6.12.0
+        shell: cmd
+        run: |
+          set Platform=x64
+          python TBuild\tdesktop\Telegram\build\prepare\prepare.py silent qt_6.12.0
+          if errorlevel 1 exit /b 1
+
+      - name: Verify Qt installation
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $qt = "TBuild/Libraries/win64/Qt-6.12.0"
+
+          $required = @(
+              "lib/Qt6Core.lib",
+              "lib/Qt6Gui.lib",
+              "lib/Qt6Widgets.lib",
+              "lib/Qt6Network.lib",
+              "lib/cmake/Qt6/Qt6Config.cmake",
+              "include/QtCore/QThread",
+              "include/QtCore/QMutex",
+              "include/QtCore/QWinEventNotifier"
+          )
+
+          foreach ($file in $required) {
+              if (!(Test-Path "$qt/$file" -PathType Leaf)) {
+                  throw "Missing Qt component: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          Write-Host "WINDOWS QT BUILD OK"
+
+      - name: Save Windows Qt libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-qt-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            TBuild/Libraries/win64/Qt-6.12.0/**
+            TBuild/Libraries/win64/tg_angle/**/*.lib
+            TBuild/Libraries/win64/tg_angle/**/*.h
+            TBuild/Libraries/win64/libwebp/**/*.lib
+            TBuild/Libraries/win64/libwebp/**/*.h
+            TBuild/Libraries/win64/liblcms2/**/*.a
+            TBuild/Libraries/win64/liblcms2/**/*.lib
+            TBuild/Libraries/win64/liblcms2/**/*.h
