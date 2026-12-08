@@ -1,0 +1,261 @@
+name: BEEGRAM Windows tgcalls
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-tgcalls:
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Get original Telegram Desktop sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Initialize original submodules
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git config --global core.longpaths true
+
+          git -C TBuild/tdesktop submodule update --init --recursive -- cmake Telegram/ThirdParty/tgcalls
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Submodule initialization failed"
+          }
+
+          $cmakeRev = (git -C TBuild/tdesktop/cmake rev-parse HEAD).Trim()
+          $callsRev = (git -C TBuild/tdesktop/Telegram/ThirdParty/tgcalls rev-parse HEAD).Trim()
+
+          if ($cmakeRev -ne "1a83ea88ff3efcbad4cb6dd723126e8ebe7c1879") {
+              throw "Incorrect CMake revision"
+          }
+
+          if ($callsRev -ne "26bf14d04fa354b942fc62551ad94395e399876e") {
+              throw "Incorrect tgcalls revision"
+          }
+
+          Write-Host "SOURCE REVISIONS OK"
+
+      - name: Restore previously built Windows WebRTC
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-webrtc-x64
+          run-id: 47992603242
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Verify restored media dependencies
+        run: |
+          $ErrorActionPreference = "Stop"
+          $libs = "TBuild/Libraries/win64"
+
+          $required = @(
+              "tg_owt/out/Release/tg_owt.lib",
+              "tg_owt/src/api/video/video_frame.h",
+              "tg_owt/src/third_party/abseil-cpp/absl/base/config.h",
+              "openssl3/out/libcrypto.lib",
+              "openssl3/out/libssl.lib",
+              "openssl3/include/openssl/ssl.h",
+              "opus/out/Release/opus.lib",
+              "opus/include/opus.h",
+              "zlib/Release/libzs.lib",
+              "mozjpeg/Release/jpeg-static.lib",
+              "local/lib/openh264.lib",
+              "local/lib/x64/vpxmt.lib",
+              "ffmpeg/libavcodec/avcodec.h",
+              "ffmpeg/libavcodec/avcodec.lib",
+              "ffmpeg/libavformat/avformat.lib",
+              "ffmpeg/libavutil/avutil.lib",
+              "ffmpeg/libavfilter/avfilter.lib",
+              "ffmpeg/libswresample/swresample.lib",
+              "ffmpeg/libswscale/swscale.lib"
+          )
+
+          foreach ($file in $required) {
+              $path = Join-Path $libs $file
+
+              if (!(Test-Path $path -PathType Leaf)) {
+                  throw "Missing dependency: $file"
+              }
+
+              if ((Get-Item $path).Length -eq 0) {
+                  throw "Empty dependency: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          $openh264 = "$libs/openh264/builddir-release"
+
+          New-Item -ItemType Directory -Force -Path $openh264 | Out-Null
+
+          Copy-Item "$libs/local/lib/openh264.lib" "$openh264/libopenh264.a" -Force
+
+          Write-Host "WINDOWS MEDIA DEPENDENCIES OK"
+
+      - name: Build original RNNoise
+        shell: cmd
+        run: |
+          set Platform=x64
+          python TBuild\tdesktop\Telegram\build\prepare\prepare.py silent rnnoise
+          if errorlevel 1 exit /b 1
+
+      - name: Prepare standalone tgcalls build
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (!(Test-Path "TBuild/Libraries/win64/rnnoise/out/Release/rnnoise.lib")) {
+              throw "RNNoise library not found"
+          }
+
+          $source = "TBuild/tdesktop/bee-cmake"
+
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
+
+          @'
+          cmake_minimum_required(VERSION 3.25)
+
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+          project(BeegramWindowsMedia LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          set(build_win64 1)
+          set(build_winarm 0)
+          set(build_winstore 0)
+          set(DESKTOP_APP_USE_PACKAGED OFF)
+
+          get_filename_component(
+              desktop_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE
+          )
+
+          get_filename_component(
+              libs_loc "${desktop_root}/../Libraries/win64" ABSOLUTE
+          )
+
+          set(cmake_helpers_loc "${desktop_root}/cmake")
+          set(third_party_loc "${desktop_root}/Telegram/ThirdParty")
+
+          include("${cmake_helpers_loc}/nice_target_sources.cmake")
+          include("${cmake_helpers_loc}/init_target.cmake")
+
+          add_library(common_options INTERFACE)
+          add_library(desktop-app::common_options ALIAS common_options)
+
+          target_compile_definitions(common_options INTERFACE
+              WIN32
+              WIN32_LEAN_AND_MEAN
+              _WINDOWS
+              NOMINMAX
+              UNICODE
+              _UNICODE
+              _CRT_SECURE_NO_WARNINGS
+          )
+
+          target_compile_options(common_options INTERFACE
+              /utf-8
+              /EHsc
+              /bigobj
+              /permissive-
+              /Zc:__cplusplus
+          )
+
+          foreach(dependency
+              openssl
+              jpeg
+              openh264
+              opus
+              vpx
+              zlib
+              rnnoise
+              ffmpeg
+              webrtc
+          )
+              add_subdirectory(
+                  "${cmake_helpers_loc}/external/${dependency}"
+                  "${CMAKE_CURRENT_BINARY_DIR}/external/${dependency}"
+              )
+          endforeach()
+
+          include("${desktop_root}/Telegram/cmake/lib_tgcalls.cmake")
+          '@ | Set-Content "$source/CMakeLists.txt" -Encoding ASCII
+
+          Write-Host "STANDALONE TGCALLS CONFIGURATION READY"
+
+      - name: Configure Windows tgcalls
+        run: |
+          cmake -S TBuild/tdesktop/bee-cmake -B TBuild/bee-tgcalls-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "CMake configuration failed"
+          }
+
+      - name: Compile original Windows tgcalls
+        run: |
+          cmake --build TBuild/bee-tgcalls-build --target lib_tgcalls --parallel 2
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "tgcalls compilation failed"
+          }
+
+      - name: Verify Windows tgcalls library
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $library = "TBuild/bee-tgcalls-build/lib_tgcalls.lib"
+
+          if (!(Test-Path $library -PathType Leaf)) {
+              throw "tgcalls library not found"
+          }
+
+          $size = (Get-Item $library).Length
+
+          if ($size -eq 0) {
+              throw "Empty tgcalls library"
+          }
+
+          $machine = dumpbin /headers $library |
+              Select-String "8664 machine" |
+              Select-Object -First 1
+
+          if (!$machine) {
+              throw "Windows x64 architecture verification failed"
+          }
+
+          Write-Host "TGCALLS LIBRARY SIZE: $size"
+          Write-Host $machine
+          Write-Host "WINDOWS TGCALLS BUILD OK"
+
+      - name: Save Windows tgcalls libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-tgcalls-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            TBuild/bee-tgcalls-build/lib_tgcalls.lib
+            TBuild/Libraries/win64/rnnoise/include/**/*.h
+            TBuild/Libraries/win64/rnnoise/out/Release/*.lib
