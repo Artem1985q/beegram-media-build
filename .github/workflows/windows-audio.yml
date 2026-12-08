@@ -1,0 +1,120 @@
+name: BEEGRAM Windows Audio
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-audio:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Get pinned Telegram Desktop sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Initialize required CMake sources
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git config --global core.longpaths true
+          git config --global user.name "BEEGRAM Build"
+          git config --global user.email "build@example.invalid"
+
+          git -C TBuild/tdesktop submodule update --init --recursive -- cmake
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "CMake initialization failed"
+          }
+
+          $revision = (git -C TBuild/tdesktop/cmake rev-parse HEAD).Trim()
+
+          if ($revision -ne "1a83ea88ff3efcbad4cb6dd723126e8ebe7c1879") {
+              throw "Unexpected CMake revision"
+          }
+
+          if (!(Test-Path "TBuild/tdesktop/cmake/external/angle/qt.cmake")) {
+              throw "Required CMake file missing"
+          }
+
+          Write-Host "CMAKE SUBMODULE OK"
+
+      - name: Build original OpenAL Soft
+        shell: cmd
+        run: |
+          set Platform=x64
+          python TBuild\tdesktop\Telegram\build\prepare\prepare.py silent openal-soft
+          if errorlevel 1 exit /b 1
+
+      - name: Verify native Windows audio library
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = "TBuild/Libraries/win64/openal-soft"
+
+          $revision = (git -C $root rev-parse HEAD).Trim()
+
+          if ($revision -notlike "d9dc53ab10*") {
+              throw "Unexpected OpenAL revision"
+          }
+
+          $library = "$root/build/RelWithDebInfo/OpenAL32.lib"
+
+          $required = @(
+              $library,
+              "$root/include/AL/al.h",
+              "$root/include/AL/alc.h",
+              "$root/include/AL/alext.h"
+          )
+
+          foreach ($file in $required) {
+              if (!(Test-Path $file -PathType Leaf)) {
+                  throw "Missing file: $file"
+              }
+
+              if ((Get-Item $file).Length -eq 0) {
+                  throw "Empty file: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          $machine = dumpbin /headers $library |
+              Select-String "8664 machine" |
+              Select-Object -First 1
+
+          if (!$machine) {
+              throw "Incorrect audio library architecture"
+          }
+
+          Write-Host "OPENAL REVISION: $revision"
+          Write-Host "OPENAL SIZE: $((Get-Item $library).Length)"
+          Write-Host "WINDOWS AUDIO LIBRARY OK"
+
+      - name: Save original Windows audio library
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-audio-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            TBuild/Libraries/win64/openal-soft/build/RelWithDebInfo/OpenAL32.lib
+            TBuild/Libraries/win64/openal-soft/include/AL/*.h
+            TBuild/Libraries/win64/openal-soft/COPYING
