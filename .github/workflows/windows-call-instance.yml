@@ -1,0 +1,1123 @@
+name: BEEGRAM Windows Call Instance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-media-final:
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Get pinned original sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Initialize original source modules
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git config --global core.longpaths true
+
+          git -C TBuild/tdesktop submodule update --init --recursive -- cmake Telegram/ThirdParty/tgcalls Telegram/lib_webrtc Telegram/lib_base Telegram/lib_crl Telegram/lib_rpl Telegram/ThirdParty/GSL Telegram/ThirdParty/expected Telegram/ThirdParty/range-v3 Telegram/ThirdParty/xxHash
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Source initialization failed"
+          }
+
+          $revisions = @{
+              "cmake" = "1a83ea88ff3efcbad4cb6dd723126e8ebe7c1879"
+              "Telegram/ThirdParty/tgcalls" = "26bf14d04fa354b942fc62551ad94395e399876e"
+              "Telegram/lib_webrtc" = "02b424229c2a77e77a6dfe8a6ae9d21c8c57cbe2"
+              "Telegram/lib_base" = "5c5c2415893b1b5be9689b395414e0d3f6b51138"
+              "Telegram/lib_crl" = "de724667d7bdfbf906f78fc405af1ee9f7723d49"
+          }
+
+          foreach ($path in $revisions.Keys) {
+              $revision = (
+                  git -C "TBuild/tdesktop/$path" rev-parse HEAD
+              ).Trim()
+
+              if ($revision -ne $revisions[$path]) {
+                  throw "Unexpected revision: $path"
+              }
+
+              Write-Host "$path REVISION OK"
+          }
+
+      - name: Locate completed audio artifacts
+        id: builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          foreach ($name in @("audio", "adm")) {
+              $json = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/windows-$name.yml/runs?status=success&per_page=1"
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Cannot locate $name workflow"
+              }
+
+              $data = $json | ConvertFrom-Json
+              $run = $data.workflow_runs |
+                  Select-Object -First 1
+
+              if (!$run) {
+                  throw "Successful $name build not found"
+              }
+
+              "${name}_run=$($run.id)" |
+                  Out-File $env:GITHUB_OUTPUT `
+                      -Encoding utf8 -Append
+          }
+
+      - name: Restore compiled WebRTC
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-webrtc-x64
+          run-id: 47992603242
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Restore compiled tgcalls
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-tgcalls-x64
+          run-id: 48007944722
+          github-token: ${{ github.token }}
+          path: TBuild
+
+      - name: Restore compiled Qt
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-qt-x64
+          run-id: 48014192267
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Restore compiled OpenAL
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-audio-x64
+          run-id: ${{ steps.builds.outputs.audio_run }}
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64/openal-soft
+
+      - name: Restore compiled ADM
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-adm-x64
+          run-id: ${{ steps.builds.outputs.adm_run }}
+          github-token: ${{ github.token }}
+          path: TBuild/bee-adm-build
+
+      - name: Verify all existing libraries
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $libs = "TBuild/Libraries/win64"
+
+          $required = @(
+              "TBuild/bee-adm-build/beegram_windows_adm.lib",
+              "TBuild/bee-tgcalls-build/lib_tgcalls.lib",
+              "$libs/tg_owt/out/Release/tg_owt.lib",
+              "$libs/rnnoise/out/Release/rnnoise.lib",
+              "$libs/Qt-6.12.0/lib/Qt6Core.lib",
+              "$libs/Qt-6.12.0/lib/cmake/Qt6/Qt6Config.cmake",
+              "$libs/openal-soft/build/RelWithDebInfo/OpenAL32.lib",
+              "$libs/openssl3/out/libcrypto.lib",
+              "$libs/openssl3/out/libssl.lib",
+              "$libs/opus/out/Release/opus.lib",
+              "$libs/local/lib/openh264.lib",
+              "$libs/local/lib/dav1d.lib",
+              "$libs/local/lib/x64/vpxmt.lib",
+              "$libs/zlib/Release/libzs.lib",
+              "$libs/mozjpeg/Release/jpeg-static.lib",
+              "$libs/ffmpeg/libavcodec/avcodec.lib",
+              "$libs/ffmpeg/libavformat/avformat.lib",
+              "$libs/ffmpeg/libavfilter/avfilter.lib",
+              "$libs/ffmpeg/libavutil/avutil.lib",
+              "$libs/ffmpeg/libswresample/swresample.lib",
+              "$libs/ffmpeg/libswscale/swscale.lib"
+          )
+
+          foreach ($file in $required) {
+              if (!(Test-Path $file -PathType Leaf)) {
+                  throw "Missing library: $file"
+              }
+
+              if ((Get-Item $file).Length -eq 0) {
+                  throw "Empty library: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          $adm = Get-Item "TBuild/bee-adm-build/beegram_windows_adm.lib"
+
+          if ($adm.Length -ne 1958960) {
+              throw "Unexpected ADM library size"
+          }
+
+          New-Item -ItemType Directory -Force `
+              -Path "$libs/openh264/builddir-release" |
+              Out-Null
+
+          Copy-Item "$libs/local/lib/openh264.lib" `
+              "$libs/openh264/builddir-release/libopenh264.a" `
+              -Force
+
+          Write-Host "ALL MEDIA LIBRARIES READY"
+
+      - name: Prepare original audio support
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $desktop = "TBuild/tdesktop"
+          $source = "$desktop/bee-engine"
+
+          New-Item -ItemType Directory -Force `
+              -Path $source | Out-Null
+
+          $ffmpeg = Get-Content `
+              "$desktop/Telegram/SourceFiles/ffmpeg/ffmpeg_utility.cpp" `
+              -Raw
+
+          $start = $ffmpeg.IndexOf(
+              "void SwresampleDeleter::operator()"
+          )
+
+          $end = $ffmpeg.IndexOf(
+              "void SwscaleDeleter::operator()"
+          )
+
+          if ($start -lt 0 -or $end -le $start) {
+              throw "Original resampler not found"
+          }
+
+          $resampler = $ffmpeg.Substring(
+              $start, $end - $start
+          )
+
+          $environment = Get-Content `
+              "$desktop/Telegram/lib_webrtc/webrtc/webrtc_environment.cpp" `
+              -Raw
+
+          $mutex = [regex]::Match(
+              $environment,
+              '(?ms)^QMutex \*OpenALDeviceListMutex\(\)\s*\{.*?^\}'
+          )
+
+          if (!$mutex.Success) {
+              throw "Original audio mutex not found"
+          }
+
+          $support = @'
+          // Derived from pinned Telegram Desktop sources.
+          // Original license and copyright terms apply.
+          // https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+          // https://github.com/desktop-app/legal/blob/master/LEGAL
+
+          #include <QMutex>
+          #include <QString>
+          #include <QImage>
+          #include "ffmpeg/ffmpeg_utility.h"
+          #include "webrtc/webrtc_environment.h"
+
+          namespace Webrtc {
+          '@
+
+          $support += "`n" + $mutex.Value + "`n}`n"
+          $support += "`nnamespace FFmpeg {`n"
+          $support += $resampler + "`n}`n"
+
+          $support | Set-Content `
+              "$source/original_audio_support.cpp" `
+              -Encoding utf8NoBOM
+
+          @'
+          #include <iostream>
+          #include <QDebug>
+          #include "base/debug_log.h"
+          #include "crl/crl_time.h"
+          #include "ffmpeg/ffmpeg_utility.h"
+
+          namespace base {
+
+          void LogWriteMain(const QString &message) {
+              qInfo().noquote() << message;
+          }
+
+          void LogWriteDebug(
+                  const QString &message,
+                  const char *file,
+                  int line) {
+              qInfo().noquote()
+                  << message << file << line;
+          }
+
+          bool LogSkipDebug() {
+              return false;
+          }
+
+          QString LogProfilePrefix() {
+              return QString::number(crl::profile()) + " ";
+          }
+
+          namespace assertion {
+
+          void log(
+                  const char *message,
+                  const char *file,
+                  int line) {
+              std::cerr << "ASSERTION: "
+                        << message << " "
+                        << file << ":"
+                        << line << std::endl;
+          }
+
+          }
+          }
+
+          namespace FFmpeg {
+
+          void LogError(
+                  const QString &method,
+                  const QString &details) {
+              qWarning().noquote()
+                  << "FFmpeg:" << method << details;
+          }
+
+          void LogError(
+                  const QString &method,
+                  AvErrorWrap error,
+                  const QString &details) {
+              qWarning().noquote()
+                  << "FFmpeg:" << method
+                  << error.code()
+                  << error.text()
+                  << details;
+          }
+
+          }
+          '@ | Set-Content `
+              "$source/beegram_diagnostics.cpp" `
+              -Encoding utf8NoBOM
+
+          Write-Host "AUDIO SUPPORT PREPARED"
+
+      - name: Prepare unified engine test
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = "TBuild/tdesktop/bee-engine"
+
+          @'
+          #include <algorithm>
+          #include <array>
+          #include <memory>
+          #include <cstdlib>
+          #include <openssl/rand.h>
+          #include <atomic>
+          #include <chrono>
+          #include <cmath>
+          #include <cstring>
+          #include <iostream>
+          #include <optional>
+          #include <string>
+          #include <thread>
+
+          #include <QCoreApplication>
+          #include <QEventLoop>
+
+          #undef emit
+          #undef slots
+          #undef signals
+
+          #include <api/task_queue/default_task_queue_factory.h>
+          #include <modules/audio_device/include/audio_device.h>
+          #include <modules/audio_device/include/audio_device_defines.h>
+
+          #include "webrtc/webrtc_device_common.h"
+          #include "webrtc/webrtc_create_adm.h"
+
+          #include <tgcalls/Instance.h>
+          #include <tgcalls/v2/InstanceV2Impl.h>
+          #include <tgcalls/v2/InstanceV2ReferenceImpl.h>
+
+          class AudioProbe final : public webrtc::AudioTransport {
+          public:
+              std::atomic<int> captureBlocks{0};
+              std::atomic<int> playbackBlocks{0};
+              std::atomic<int> peak{0};
+
+              int32_t RecordedDataIsAvailable(
+                  const void *audio,
+                  size_t frames,
+                  size_t bytes,
+                  size_t channels,
+                  uint32_t rate,
+                  uint32_t delay,
+                  int32_t drift,
+                  uint32_t mic,
+                  bool pressed,
+                  uint32_t &newMic,
+                  std::optional<int64_t> timestamp
+              ) override {
+                  newMic = mic;
+
+                  if (audio && bytes == channels * sizeof(int16_t)) {
+                      const auto *samples =
+                          static_cast<const int16_t *>(audio);
+
+                      int level = 0;
+
+                      for (size_t i = 0; i < frames * channels; ++i) {
+                          level = std::max(
+                              level,
+                              std::abs(int(samples[i]))
+                          );
+                      }
+
+                      int old = peak.load();
+
+                      while (level > old &&
+                          !peak.compare_exchange_weak(old, level)) {
+                      }
+
+                      ++captureBlocks;
+                  }
+
+                  return 0;
+              }
+
+              int32_t NeedMorePlayData(
+                  size_t frames,
+                  size_t bytes,
+                  size_t channels,
+                  uint32_t rate,
+                  void *audio,
+                  size_t &output,
+                  int64_t *elapsed,
+                  int64_t *ntp
+              ) override {
+                  output = 0;
+
+                  if (!audio) {
+                      return -1;
+                  }
+
+                  std::memset(audio, 0, frames * bytes);
+
+                  if (bytes == channels * sizeof(int16_t) && rate) {
+                      auto *samples = static_cast<int16_t *>(audio);
+
+                      for (size_t i = 0; i < frames; ++i) {
+                          const auto value = static_cast<int16_t>(
+                              1000.0 * std::sin(phase_)
+                          );
+
+                          phase_ += 6.283185307179586 * 440.0 / rate;
+
+                          if (phase_ >= 6.283185307179586) {
+                              phase_ -= 6.283185307179586;
+                          }
+
+                          for (size_t c = 0; c < channels; ++c) {
+                              samples[i * channels + c] = value;
+                          }
+                      }
+
+                      ++playbackBlocks;
+                  }
+
+                  output = frames * channels;
+
+                  if (elapsed) *elapsed = -1;
+                  if (ntp) *ntp = -1;
+
+                  return 0;
+              }
+
+              void PullRenderData(
+                  int bits,
+                  int rate,
+                  size_t channels,
+                  size_t frames,
+                  void *audio,
+                  int64_t *elapsed,
+                  int64_t *ntp
+              ) override {
+                  if (audio) {
+                      std::memset(
+                          audio,
+                          0,
+                          frames * channels * (bits / 8)
+                      );
+                  }
+
+                  if (elapsed) *elapsed = -1;
+                  if (ntp) *ntp = -1;
+              }
+
+          private:
+              double phase_ = 0.0;
+          };
+
+          void ProcessEventsFor(int seconds) {
+              const auto end =
+                  std::chrono::steady_clock::now()
+                  + std::chrono::seconds(seconds);
+
+              while (std::chrono::steady_clock::now() < end) {
+                  QCoreApplication::processEvents(
+                      QEventLoop::AllEvents
+                  );
+
+                  std::this_thread::sleep_for(
+                      std::chrono::milliseconds(10)
+                  );
+              }
+          }
+
+          int main(int argc, char *argv[]) {
+              QCoreApplication app(argc, argv);
+
+              std::cout
+                  << "BEEGRAM Windows Media"
+                  << std::endl;
+
+              if (!tgcalls::Register<tgcalls::InstanceV2Impl>()) {
+                  return 1;
+              }
+
+              if (!tgcalls::Register<tgcalls::InstanceV2ReferenceImpl>()) {
+                  return 2;
+              }
+
+              const auto versions = tgcalls::Meta::Versions();
+
+              if (std::find(
+                      versions.begin(),
+                      versions.end(),
+                      std::string("13.0.0")
+                  ) == versions.end()) {
+                  return 3;
+              }
+
+              if (tgcalls::Meta::MaxLayer() != 92) {
+                  return 4;
+              }
+
+              std::cout
+                  << "TGCALLS ENGINE OK"
+                  << std::endl;
+
+              auto creator = Webrtc::AudioDeviceModuleCreator(
+                  [](auto callback) {
+                      (void)callback;
+                  }
+              );
+
+              if (!creator) {
+                  return 5;
+              }
+
+              std::cout
+                  << "ORIGINAL AUDIO FACTORY LINK OK"
+                  << std::endl;
+
+              if (argc >= 2 &&
+                  std::string(argv[1]) == "--instance") {
+
+                  struct InstanceProbe {
+                      std::atomic<int> admCalls{0};
+                      std::atomic<int> admReady{0};
+                      std::atomic<int> signalCount{0};
+                      std::atomic<bool> stopped{false};
+                  };
+
+                  auto probe = std::make_shared<InstanceProbe>();
+
+                  auto key = std::make_shared<
+                      std::array<
+                          uint8_t,
+                          tgcalls::EncryptionKey::kSize
+                      >
+                  >();
+
+                  if (RAND_bytes(
+                          key->data(),
+                          static_cast<int>(key->size())
+                      ) != 1) {
+                      std::cerr << "TEST KEY FAILED" << std::endl;
+                      return 20;
+                  }
+
+                  tgcalls::Config config;
+                  config.initializationTimeout = 20.0;
+                  config.receiveTimeout = 20.0;
+                  config.enableP2P = true;
+                  config.enableAEC = true;
+                  config.enableNS = true;
+                  config.enableAGC = true;
+                  config.maxApiLayer = tgcalls::Meta::MaxLayer();
+                  config.customParameters = "{}";
+
+                  tgcalls::Descriptor descriptor{
+                      .version = "13.0.0",
+                      .config = config,
+                      .initialNetworkType =
+                          tgcalls::NetworkType::WiFi,
+                      .encryptionKey =
+                          tgcalls::EncryptionKey(key, true)
+                  };
+
+                  descriptor.stateUpdated =
+                      [](tgcalls::State state) {
+                          std::cout << "ENGINE STATE: "
+                                    << static_cast<int>(state)
+                                    << std::endl;
+                      };
+
+                  descriptor.signalBarsUpdated = [](int) {};
+                  descriptor.audioLevelUpdated = [](float) {};
+                  descriptor.remoteBatteryLevelIsLowUpdated =
+                      [](bool) {};
+                  descriptor.remoteMediaStateUpdated =
+                      [](tgcalls::AudioState, tgcalls::VideoState) {};
+                  descriptor.remotePrefferedAspectRatioUpdated =
+                      [](float) {};
+
+                  descriptor.signalingDataEmitted =
+                      [probe](const std::vector<uint8_t>& data) {
+                          if (!data.empty()) {
+                              ++probe->signalCount;
+                              std::cout << "SIGNALING BYTES: "
+                                        << data.size()
+                                        << std::endl;
+                          }
+                      };
+
+                  descriptor.createAudioDeviceModule =
+                      [creator, probe](
+                          webrtc::TaskQueueFactory* factory
+                      ) {
+                          ++probe->admCalls;
+
+                          std::cout << "INSTANCE ADM REQUEST"
+                                    << std::endl;
+
+                          auto adm = creator(factory);
+
+                          if (adm && adm->Initialized()) {
+                              ++probe->admReady;
+
+                              std::cout << "INSTANCE ADM READY"
+                                        << std::endl;
+                          } else {
+                              std::cerr << "INSTANCE ADM FAILED"
+                                        << std::endl;
+
+                              std::quick_exit(21);
+                          }
+
+                          return adm;
+                      };
+
+                  auto instance = tgcalls::Meta::Create(
+                      "13.0.0",
+                      std::move(descriptor)
+                  );
+
+                  if (!instance) {
+                      std::cerr << "INSTANCE CREATE FAILED"
+                                << std::endl;
+                      return 22;
+                  }
+
+                  std::cout << "NATIVE INSTANCE CREATED"
+                            << std::endl;
+
+                  instance->setMuteMicrophone(true);
+
+                  ProcessEventsFor(8);
+
+                  std::cout << "STOPPING NATIVE INSTANCE"
+                            << std::endl;
+
+                  instance->stop(
+                      [probe](tgcalls::FinalState) {
+                          probe->stopped.store(true);
+                      }
+                  );
+
+                  for (int i = 0;
+                       i < 15 && !probe->stopped.load();
+                       ++i) {
+                      ProcessEventsFor(1);
+                  }
+
+                  if (!probe->stopped.load()) {
+                      std::cerr << "INSTANCE STOP TIMEOUT"
+                                << std::endl;
+                      std::quick_exit(23);
+                  }
+
+                  std::cout << "NATIVE INSTANCE STOP CALLBACK OK"
+                            << std::endl;
+
+                  instance.reset();
+
+                  ProcessEventsFor(2);
+
+                  std::cout << "ADM CALLS: "
+                            << probe->admCalls.load()
+                            << std::endl;
+
+                  std::cout << "ADM READY: "
+                            << probe->admReady.load()
+                            << std::endl;
+
+                  std::cout << "SIGNALING MESSAGES: "
+                            << probe->signalCount.load()
+                            << std::endl;
+
+                  if (probe->admCalls.load() == 0 ||
+                      probe->admReady.load() == 0 ||
+                      probe->signalCount.load() == 0) {
+
+                      std::cerr << "INSTANCE TEST INCOMPLETE"
+                                << std::endl;
+                      return 24;
+                  }
+
+                  std::cout << "BEEGRAM WINDOWS CALL INSTANCE OK"
+                            << std::endl;
+
+                  return 0;
+              }
+
+              if (argc < 2 ||
+                  std::string(argv[1]) != "--audio") {
+                  std::cout
+                      << "BEEGRAM WINDOWS MEDIA LINK OK"
+                      << std::endl;
+                  return 0;
+              }
+
+              auto factory =
+                  webrtc::CreateDefaultTaskQueueFactory();
+
+              AudioProbe probe;
+              auto adm = creator(factory.get());
+
+              if (!adm || !adm->Initialized()) {
+                  std::cerr
+                      << "ADM INITIALIZATION FAILED"
+                      << std::endl;
+                  return 10;
+              }
+
+              auto cleanup = [&] {
+                  if (adm->Recording()) {
+                      adm->StopRecording();
+                  }
+
+                  if (adm->Playing()) {
+                      adm->StopPlayout();
+                  }
+
+                  adm->RegisterAudioCallback(nullptr);
+                  adm->Terminate();
+                  adm = nullptr;
+              };
+
+              std::cout
+                  << "NATIVE ADM INITIALIZED"
+                  << std::endl;
+
+              if (adm->RegisterAudioCallback(&probe) != 0) {
+                  cleanup();
+                  return 11;
+              }
+
+              std::cout
+                  << "MICROPHONE TEST - SPEAK NOW"
+                  << std::endl;
+
+              if (adm->InitRecording() != 0 ||
+                  adm->StartRecording() != 0) {
+                  cleanup();
+                  return 12;
+              }
+
+              ProcessEventsFor(5);
+              adm->StopRecording();
+
+              std::cout
+                  << "CAPTURE BLOCKS: "
+                  << probe.captureBlocks.load()
+                  << std::endl;
+
+              std::cout
+                  << "MICROPHONE PEAK: "
+                  << probe.peak.load()
+                  << std::endl;
+
+              std::cout
+                  << "SPEAKER TEST - LOW LEVEL TONE"
+                  << std::endl;
+
+              if (adm->InitPlayout() != 0 ||
+                  adm->StartPlayout() != 0) {
+                  cleanup();
+                  return 13;
+              }
+
+              ProcessEventsFor(3);
+              adm->StopPlayout();
+
+              cleanup();
+
+              std::cout
+                  << "PLAYBACK BLOCKS: "
+                  << probe.playbackBlocks.load()
+                  << std::endl;
+
+              if (probe.captureBlocks.load() == 0 ||
+                  probe.playbackBlocks.load() == 0 ||
+                  probe.peak.load() == 0) {
+                  std::cerr
+                      << "AUDIO DATA NOT CONFIRMED"
+                      << std::endl;
+                  return 14;
+              }
+
+              std::cout
+                  << "NATIVE AUDIO DATA TEST OK"
+                  << std::endl;
+
+              return 0;
+          }
+          '@ | Set-Content `
+              "$source/main.cpp" `
+              -Encoding utf8NoBOM
+
+      - name: Prepare explicit CMake configuration
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = "TBuild/tdesktop/bee-engine"
+
+          @'
+          cmake_minimum_required(VERSION 3.25)
+
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+          project(BeegramWindowsMedia LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          set(build_win64 1)
+          set(build_winarm 0)
+          set(build_winstore 0)
+          set(DESKTOP_APP_USE_PACKAGED OFF)
+
+          get_filename_component(
+              desktop_root
+              "${CMAKE_CURRENT_SOURCE_DIR}/.."
+              ABSOLUTE
+          )
+
+          get_filename_component(
+              libs_loc
+              "${desktop_root}/../Libraries/win64"
+              ABSOLUTE
+          )
+
+          set(tg "${desktop_root}/Telegram")
+          set(rtc "${tg}/lib_webrtc")
+          set(qt "${libs_loc}/Qt-6.12.0")
+          set(owt "${libs_loc}/tg_owt/src")
+          set(cmake_helpers_loc "${desktop_root}/cmake")
+
+          foreach(dependency
+              openssl
+              jpeg
+              openh264
+              opus
+              vpx
+              zlib
+              rnnoise
+              ffmpeg
+              webrtc
+          )
+              add_subdirectory(
+                  "${cmake_helpers_loc}/external/${dependency}"
+                  "${CMAKE_CURRENT_BINARY_DIR}/external/${dependency}"
+              )
+          endforeach()
+
+          set(ZLIB_INCLUDE_DIR
+              "${libs_loc}/zlib"
+              CACHE PATH "" FORCE
+          )
+
+          set(ZLIB_LIBRARY
+              "${libs_loc}/zlib/Release/libzs.lib"
+              CACHE FILEPATH "" FORCE
+          )
+
+          set(ZLIB_LIBRARY_RELEASE
+              "${libs_loc}/zlib/Release/libzs.lib"
+              CACHE FILEPATH "" FORCE
+          )
+
+          set(ZLIB_LIBRARY_DEBUG
+              "${libs_loc}/zlib/Debug/libzsd.lib"
+              CACHE FILEPATH "" FORCE
+          )
+
+          find_package(
+              Qt6 6.12.0 EXACT CONFIG REQUIRED
+              COMPONENTS Core
+              PATHS "${qt}"
+              NO_DEFAULT_PATH
+          )
+
+          add_library(bee_tgcalls STATIC IMPORTED GLOBAL)
+
+          set_target_properties(
+              bee_tgcalls PROPERTIES
+              IMPORTED_LOCATION
+              "${desktop_root}/../bee-tgcalls-build/lib_tgcalls.lib"
+          )
+
+          add_library(bee_adm STATIC IMPORTED GLOBAL)
+
+          set_target_properties(
+              bee_adm PROPERTIES
+              IMPORTED_LOCATION
+              "${desktop_root}/../bee-adm-build/beegram_windows_adm.lib"
+          )
+
+          add_executable(beegram-media
+              main.cpp
+              original_audio_support.cpp
+              beegram_diagnostics.cpp
+              "${tg}/lib_base/base/algorithm.cpp"
+              "${tg}/lib_base/base/platform/win/base_windows_safe_library.cpp"
+              "${tg}/lib_crl/crl/crl_time.cpp"
+              "${tg}/lib_crl/crl/winapi/crl_winapi_time.cpp"
+          )
+
+          target_precompile_headers(
+              beegram-media PRIVATE
+              "${rtc}/webrtc/webrtc_pch.h"
+          )
+
+          target_include_directories(beegram-media PRIVATE
+              "${tg}/ThirdParty/tgcalls"
+              "${tg}/ThirdParty/tgcalls/tgcalls"
+              "${rtc}"
+              "${tg}/lib_base"
+              "${tg}/lib_crl"
+              "${tg}/lib_rpl"
+              "${tg}/ThirdParty/GSL/include"
+              "${tg}/ThirdParty/expected/include"
+              "${tg}/ThirdParty/range-v3/include"
+              "${tg}/ThirdParty/xxHash"
+              "${tg}/SourceFiles"
+              "${qt}/include"
+              "${qt}/include/QtCore"
+              "${qt}/include/QtGui"
+              "${qt}/include/QtCore/6.12.0"
+              "${qt}/include/QtCore/6.12.0/QtCore"
+              "${qt}/include/QtGui/6.12.0"
+              "${qt}/include/QtGui/6.12.0/QtGui"
+              "${qt}/mkspecs/win32-msvc"
+              "${owt}"
+              "${owt}/third_party/abseil-cpp"
+              "${owt}/third_party/libyuv/include"
+              "${libs_loc}/openal-soft/include"
+              "${libs_loc}/openal-soft/include/AL"
+              "${libs_loc}/ffmpeg"
+              "${libs_loc}/openssl3/include"
+          )
+
+          target_compile_definitions(beegram-media PRIVATE
+              WIN32
+              _WINDOWS
+              WIN32_LEAN_AND_MEAN
+              NOMINMAX
+              UNICODE
+              _UNICODE
+              _WIN32_WINNT=0x0A00
+              WINVER=0x0A00
+              _CRT_SECURE_NO_WARNINGS
+              _REENTRANT
+              QT_STATIC
+              QT_STATICPLUGIN
+              QT_CORE_LIB
+              QT_GUI_LIB
+              CRL_USE_WINAPI
+              CRL_USE_WINAPI_TIME
+              AL_LIBTYPE_STATIC
+              XXH_INLINE_ALL
+              TGCALLS_USE_STD_OPTIONAL
+              WEBRTC_APP_TDESKTOP
+              WEBRTC_WIN
+              WEBRTC_ENABLE_PROTOBUF=0
+              WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE
+              WEBRTC_LIBRARY_IMPL
+              WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS=1
+              ABSL_ALLOCATOR_NOTHROW=1
+              RTC_ENABLE_H265
+              RTC_ENABLE_VP9
+              RTC_ENABLE_WIN_WGC
+              HAVE_SCTP
+              WEBRTC_USE_H264
+              WEBRTC_USE_BUILTIN_ISAC_FLOAT
+              WEBRTC_HAVE_DCSCTP
+              WEBRTC_HAVE_SCTP
+          )
+
+          target_compile_options(beegram-media PRIVATE
+              /utf-8
+              /EHsc
+              /bigobj
+              /Zc:__cplusplus
+              /permissive-
+          )
+
+          target_link_libraries(beegram-media PRIVATE
+              bee_tgcalls
+              bee_adm
+              desktop-app::external_webrtc
+              desktop-app::external_ffmpeg
+              desktop-app::external_openssl
+              desktop-app::external_opus
+              desktop-app::external_rnnoise
+              desktop-app::external_zlib
+
+              "${libs_loc}/local/lib/dav1d.lib"
+              "${libs_loc}/openal-soft/build/RelWithDebInfo/OpenAL32.lib"
+
+              Qt6::Core
+
+              d3d11
+              dxgi
+              dwmapi
+              iphlpapi
+              secur32
+              crypt32
+              bcrypt
+              shcore
+              strmiids
+              winmm
+              ws2_32
+              mswsock
+              ole32
+              oleaut32
+              uuid
+              avrt
+              version
+              setupapi
+              propsys
+              shell32
+              shlwapi
+              user32
+              gdi32
+              mf
+              mfplat
+              mfuuid
+              mfreadwrite
+              windowsapp
+              dsound
+              ksuser
+              runtimeobject
+              advapi32
+              userenv
+              imm32
+          )
+          '@ | Set-Content `
+              "$source/CMakeLists.txt" `
+              -Encoding utf8NoBOM
+
+          Write-Host "EXPLICIT CMAKE READY"
+
+      - name: Configure unified media engine
+        run: |
+          cmake -S TBuild/tdesktop/bee-engine `
+              -B TBuild/bee-engine-build `
+              -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Media configuration failed"
+          }
+
+      - name: Link unified media engine
+        run: |
+          cmake --build TBuild/bee-engine-build `
+              --target beegram-media `
+              --parallel 2
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Media engine build failed"
+          }
+
+      - name: Verify native executable
+        run: |
+          $exe = "TBuild/bee-engine-build/beegram-media.exe"
+
+          if (!(Test-Path $exe -PathType Leaf)) {
+              throw "Media executable not found"
+          }
+
+          & ".\$exe"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Native executable test failed"
+          }
+
+          dumpbin /dependents $exe
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Dependency verification failed"
+          }
+
+          Write-Host "WINDOWS MEDIA LINK VERIFIED"
+
+      - name: Save unified Windows media engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-call-instance-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            TBuild/bee-engine-build/beegram-media.exe
+            TBuild/tdesktop/bee-engine/*.cpp
+            TBuild/tdesktop/bee-engine/CMakeLists.txt
