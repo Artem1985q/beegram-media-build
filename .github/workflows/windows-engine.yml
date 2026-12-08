@@ -1,0 +1,329 @@
+name: BEEGRAM Windows Engine
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-engine:
+    runs-on: windows-2022
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Get pinned Telegram Desktop sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Initialize required sources
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git config --global core.longpaths true
+
+          git -C TBuild/tdesktop submodule update --init --recursive -- cmake Telegram/ThirdParty/tgcalls
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Submodule initialization failed"
+          }
+
+          $revision = (git -C TBuild/tdesktop/Telegram/ThirdParty/tgcalls rev-parse HEAD).Trim()
+
+          if ($revision -ne "26bf14d04fa354b942fc62551ad94395e399876e") {
+              throw "Unexpected tgcalls revision"
+          }
+
+          Write-Host "SOURCE REVISION OK"
+
+      - name: Restore Windows WebRTC
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-webrtc-x64
+          run-id: 47992603242
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Restore Windows tgcalls
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-tgcalls-x64
+          run-id: 48007944722
+          github-token: ${{ github.token }}
+          path: TBuild
+
+      - name: Verify libraries
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $libs = "TBuild/Libraries/win64"
+
+          $required = @(
+              "TBuild/bee-tgcalls-build/lib_tgcalls.lib",
+              "$libs/tg_owt/out/Release/tg_owt.lib",
+              "$libs/rnnoise/out/Release/rnnoise.lib",
+              "$libs/openssl3/out/libcrypto.lib",
+              "$libs/openssl3/out/libssl.lib",
+              "$libs/opus/out/Release/opus.lib",
+              "$libs/local/lib/openh264.lib",
+              "$libs/local/lib/dav1d.lib",
+              "$libs/local/lib/x64/vpxmt.lib",
+              "$libs/zlib/Release/libzs.lib",
+              "$libs/mozjpeg/Release/jpeg-static.lib",
+              "$libs/ffmpeg/libavcodec/avcodec.lib",
+              "$libs/ffmpeg/libavformat/avformat.lib",
+              "$libs/ffmpeg/libavfilter/avfilter.lib",
+              "$libs/ffmpeg/libavutil/avutil.lib",
+              "$libs/ffmpeg/libswresample/swresample.lib",
+              "$libs/ffmpeg/libswscale/swscale.lib"
+          )
+
+          foreach ($file in $required) {
+              if (!(Test-Path $file -PathType Leaf)) {
+                  throw "Missing library: $file"
+              }
+
+              if ((Get-Item $file).Length -eq 0) {
+                  throw "Empty library: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          New-Item -ItemType Directory -Force `
+              -Path "$libs/openh264/builddir-release" |
+              Out-Null
+
+          Copy-Item "$libs/local/lib/openh264.lib" `
+              "$libs/openh264/builddir-release/libopenh264.a" `
+              -Force
+
+          Write-Host "MEDIA LIBRARIES READY"
+
+      - name: Prepare native engine executable
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = "TBuild/tdesktop/bee-engine"
+
+          New-Item -ItemType Directory -Force `
+              -Path $source | Out-Null
+
+          @'
+          #include <array>
+          #include <algorithm>
+          #include <iostream>
+          #include <string>
+          #include <tgcalls/Instance.h>
+          #include <tgcalls/v2/InstanceV2Impl.h>
+          #include <tgcalls/v2/InstanceV2ReferenceImpl.h>
+
+          int main() {
+              std::cout << "BEEGRAM Windows Media\n";
+
+              if (!tgcalls::Register<tgcalls::InstanceV2Impl>()) {
+                  return 1;
+              }
+
+              if (!tgcalls::Register<tgcalls::InstanceV2ReferenceImpl>()) {
+                  return 2;
+              }
+
+              const auto versions = tgcalls::Meta::Versions();
+
+              for (const auto &version : versions) {
+                  std::cout << "ENGINE VERSION: " << version << '\n';
+              }
+
+              if (std::find(
+                      versions.begin(),
+                      versions.end(),
+                      std::string("13.0.0")
+                  ) == versions.end()) {
+                  return 3;
+              }
+
+              const auto layer = tgcalls::Meta::MaxLayer();
+
+              std::cout << "MAX LAYER: " << layer << '\n';
+
+              if (layer != 92) {
+                  return 4;
+              }
+
+              std::cout << "BEEGRAM WINDOWS ENGINE LINK OK\n";
+
+              return 0;
+          }
+          '@ | Set-Content "$source/main.cpp" -Encoding ASCII
+
+          @'
+          cmake_minimum_required(VERSION 3.25)
+
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+          project(BeegramWindowsEngine LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          set(build_win64 1)
+          set(build_winarm 0)
+          set(build_winstore 0)
+          set(DESKTOP_APP_USE_PACKAGED OFF)
+
+          get_filename_component(
+              desktop_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE
+          )
+
+          get_filename_component(
+              libs_loc "${desktop_root}/../Libraries/win64" ABSOLUTE
+          )
+
+          set(cmake_helpers_loc "${desktop_root}/cmake")
+
+          foreach(dependency
+              openssl
+              jpeg
+              openh264
+              opus
+              vpx
+              zlib
+              rnnoise
+              ffmpeg
+              webrtc
+          )
+              add_subdirectory(
+                  "${cmake_helpers_loc}/external/${dependency}"
+                  "${CMAKE_CURRENT_BINARY_DIR}/external/${dependency}"
+              )
+          endforeach()
+
+          add_library(bee_tgcalls STATIC IMPORTED GLOBAL)
+
+          set_target_properties(bee_tgcalls PROPERTIES
+              IMPORTED_LOCATION
+              "${desktop_root}/../bee-tgcalls-build/lib_tgcalls.lib"
+          )
+
+          add_executable(beegram-media main.cpp)
+
+          target_include_directories(beegram-media PRIVATE
+              "${desktop_root}/Telegram/ThirdParty/tgcalls"
+              "${desktop_root}/Telegram/ThirdParty/tgcalls/tgcalls"
+          )
+
+          target_compile_definitions(beegram-media PRIVATE
+              WIN32
+              WIN32_LEAN_AND_MEAN
+              NOMINMAX
+              UNICODE
+              _UNICODE
+              TGCALLS_USE_STD_OPTIONAL
+              WEBRTC_APP_TDESKTOP
+          )
+
+          target_compile_options(beegram-media PRIVATE
+              /utf-8
+              /EHsc
+              /bigobj
+              /Zc:__cplusplus
+          )
+
+          target_link_libraries(beegram-media PRIVATE
+              bee_tgcalls
+              desktop-app::external_webrtc
+              desktop-app::external_ffmpeg
+              desktop-app::external_openssl
+              desktop-app::external_opus
+              desktop-app::external_rnnoise
+              desktop-app::external_zlib
+              "${libs_loc}/local/lib/dav1d.lib"
+              d3d11
+              dxgi
+              dwmapi
+              iphlpapi
+              secur32
+              crypt32
+              bcrypt
+              shcore
+              strmiids
+              winmm
+              ws2_32
+              mswsock
+              ole32
+              oleaut32
+              uuid
+              avrt
+              version
+              setupapi
+              propsys
+              shell32
+              shlwapi
+              user32
+              gdi32
+              mf
+              mfplat
+              mfuuid
+              mfreadwrite
+              windowsapp
+          )
+          '@ | Set-Content "$source/CMakeLists.txt" -Encoding ASCII
+
+      - name: Configure Windows executable
+        run: |
+          cmake -S TBuild/tdesktop/bee-engine `
+              -B TBuild/bee-engine-build `
+              -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "CMake configuration failed"
+          }
+
+      - name: Link Windows engine
+        run: |
+          cmake --build TBuild/bee-engine-build `
+              --target beegram-media `
+              --parallel 2
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Windows engine link failed"
+          }
+
+      - name: Run native engine verification
+        run: |
+          & ".\TBuild\bee-engine-build\beegram-media.exe"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Native engine verification failed"
+          }
+
+          dumpbin /dependents TBuild/bee-engine-build/beegram-media.exe
+
+          Write-Host "WINDOWS ENGINE VERIFIED"
+
+      - name: Save Windows engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-engine-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            TBuild/bee-engine-build/beegram-media.exe
