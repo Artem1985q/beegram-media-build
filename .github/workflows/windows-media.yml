@@ -1,0 +1,88 @@
+name: BEEGRAM Windows Media
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-media:
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Get original Telegram Desktop sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Prepare build environment
+        run: |
+          git config --global user.name "BEEGRAM Build"
+          git config --global user.email "build@example.invalid"
+          git config --global core.longpaths true
+          set Platform=x64
+          cl
+          cmake --version
+          ninja --version
+          python --version
+
+      - name: Build original media dependencies
+        run: |
+          set Platform=x64
+          python TBuild\tdesktop\Telegram\build\prepare\prepare.py silent patches msys64 python jom zlib mozjpeg openssl3 opus gas-preprocessor dav1d openh264 libvpx nv-codec-headers ffmpeg tg_owt
+
+      - name: Verify Windows WebRTC
+        shell: pwsh
+        run: |
+          $root = "TBuild/Libraries/win64"
+          $owt = "$root/tg_owt"
+          $expected = "a9aea5d1b0bb02a9646941906d671186e9b8bace"
+
+          $actual = (git -C $owt rev-parse HEAD).Trim()
+
+          if ($actual -ne $expected) {
+              throw "Unexpected tg_owt revision"
+          }
+
+          $libs = @(Get-ChildItem "$owt/out" -Recurse -File -Filter "tg_owt.lib")
+
+          if ($libs.Count -eq 0) {
+              throw "WebRTC library not found"
+          }
+
+          foreach ($lib in $libs) {
+              Write-Host "$($lib.FullName) : $($lib.Length)"
+              if ($lib.Length -eq 0) {
+                  throw "Empty library"
+              }
+          }
+
+          Write-Host "WINDOWS WEBRTC BUILD OK"
+
+      - name: Save Windows media libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-webrtc-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            TBuild/Libraries/win64/**/*.lib
+            TBuild/Libraries/win64/**/*.h
+            TBuild/Libraries/win64/**/*.hpp
+            TBuild/Libraries/win64/**/*.inc
+            TBuild/Libraries/win64/**/*.cmake
