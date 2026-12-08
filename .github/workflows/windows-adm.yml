@@ -1,0 +1,303 @@
+name: BEEGRAM Windows Audio Adapter
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-adm:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Get original pinned sources
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: 14b0042631681a708b9917a2aef162205550aedf
+          path: TBuild/tdesktop
+          persist-credentials: false
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.44
+
+      - name: Initialize original adapter dependencies
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git config --global core.longpaths true
+
+          git -C TBuild/tdesktop submodule update --init --recursive -- Telegram/lib_webrtc Telegram/lib_base Telegram/lib_crl Telegram/lib_rpl Telegram/ThirdParty/GSL Telegram/ThirdParty/expected Telegram/ThirdParty/range-v3 Telegram/ThirdParty/xxHash
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Submodule initialization failed"
+          }
+
+          $rev = (git -C TBuild/tdesktop/Telegram/lib_webrtc rev-parse HEAD).Trim()
+
+          if ($rev -ne "02b424229c2a77e77a6dfe8a6ae9d21c8c57cbe2") {
+              throw "Unexpected audio adapter revision"
+          }
+
+          Write-Host "ORIGINAL AUDIO SOURCES OK"
+
+      - name: Find successful OpenAL build
+        id: audio
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $result = gh api "repos/${{ github.repository }}/actions/workflows/windows-audio.yml/runs?status=success&per_page=1"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Cannot locate OpenAL build"
+          }
+
+          $runs = $result | ConvertFrom-Json
+          $run = $runs.workflow_runs | Select-Object -First 1
+
+          if (!$run) {
+              throw "Successful OpenAL build not found"
+          }
+
+          "run_id=$($run.id)" |
+              Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Restore Windows WebRTC
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-webrtc-x64
+          run-id: 47992603242
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Restore Windows Qt
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-qt-x64
+          run-id: 48014192267
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64
+
+      - name: Restore Windows OpenAL
+        uses: actions/download-artifact@v4
+        with:
+          name: beegram-windows-audio-x64
+          run-id: ${{ steps.audio.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: TBuild/Libraries/win64/openal-soft
+
+      - name: Verify original sources and dependencies
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = "TBuild/tdesktop/Telegram"
+          $libs = "TBuild/Libraries/win64"
+
+          $required = @(
+              "$root/lib_webrtc/webrtc/details/webrtc_openal_adm.cpp",
+              "$root/lib_webrtc/webrtc/platform/win/webrtc_loopback_adm_win.cpp",
+              "$root/lib_webrtc/webrtc/webrtc_create_adm.cpp",
+              "$root/lib_webrtc/webrtc/webrtc_pch.h",
+              "$root/lib_base/base/basic_types.h",
+              "$root/lib_crl/crl/crl_time.h",
+              "$root/lib_rpl/rpl/rpl.h",
+              "$root/SourceFiles/ffmpeg/ffmpeg_utility.h",
+              "$libs/Qt-6.12.0/lib/Qt6Core.lib",
+              "$libs/Qt-6.12.0/include/QtCore/QThread",
+              "$libs/Qt-6.12.0/include/QtCore/QWinEventNotifier",
+              "$libs/openal-soft/include/AL/al.h",
+              "$libs/openal-soft/include/AL/alc.h",
+              "$libs/openal-soft/build/RelWithDebInfo/OpenAL32.lib",
+              "$libs/tg_owt/src/api/environment/environment_factory.h",
+              "$libs/tg_owt/out/Release/tg_owt.lib",
+              "$libs/ffmpeg/libswresample/swresample.h"
+          )
+
+          foreach ($file in $required) {
+              if (!(Test-Path $file -PathType Leaf)) {
+                  throw "Missing dependency: $file"
+              }
+
+              Write-Host "$file OK"
+          }
+
+          Write-Host "AUDIO ADAPTER DEPENDENCIES OK"
+
+      - name: Prepare audio adapter compilation
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = "TBuild/tdesktop/bee-adm"
+
+          New-Item -ItemType Directory -Force `
+              -Path $source | Out-Null
+
+          @'
+          cmake_minimum_required(VERSION 3.25)
+
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+          project(BeegramWindowsAudioAdapter LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          get_filename_component(
+              desktop "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE
+          )
+
+          get_filename_component(
+              libs "${desktop}/../Libraries/win64" ABSOLUTE
+          )
+
+          set(tg "${desktop}/Telegram")
+          set(rtc "${tg}/lib_webrtc")
+          set(qt "${libs}/Qt-6.12.0")
+          set(owt "${libs}/tg_owt/src")
+
+          add_library(beegram_windows_adm STATIC
+              "${rtc}/webrtc/details/webrtc_openal_adm.cpp"
+              "${rtc}/webrtc/platform/win/webrtc_loopback_adm_win.cpp"
+              "${rtc}/webrtc/webrtc_create_adm.cpp"
+          )
+
+          target_precompile_headers(beegram_windows_adm PRIVATE
+              "${rtc}/webrtc/webrtc_pch.h"
+          )
+
+          target_include_directories(beegram_windows_adm PRIVATE
+              "${rtc}"
+              "${tg}/lib_base"
+              "${tg}/lib_crl"
+              "${tg}/lib_rpl"
+              "${tg}/ThirdParty/GSL/include"
+              "${tg}/ThirdParty/expected/include"
+              "${tg}/ThirdParty/range-v3/include"
+              "${tg}/ThirdParty/xxHash"
+              "${tg}/SourceFiles"
+              "${qt}/include"
+              "${qt}/include/QtCore"
+              "${qt}/include/QtGui"
+              "${qt}/include/QtCore/6.12.0"
+              "${qt}/include/QtCore/6.12.0/QtCore"
+              "${qt}/include/QtGui/6.12.0"
+              "${qt}/include/QtGui/6.12.0/QtGui"
+              "${qt}/mkspecs/win32-msvc"
+              "${owt}"
+              "${owt}/third_party/abseil-cpp"
+              "${owt}/third_party/libyuv/include"
+              "${libs}/openal-soft/include"
+              "${libs}/openal-soft/include/AL"
+              "${libs}/ffmpeg"
+              "${libs}/openssl3/include"
+          )
+
+          target_compile_definitions(beegram_windows_adm PRIVATE
+              WIN32
+              _WINDOWS
+              WIN32_LEAN_AND_MEAN
+              NOMINMAX
+              UNICODE
+              _UNICODE
+              _WIN32_WINNT=0x0A00
+              WINVER=0x0A00
+              _CRT_SECURE_NO_WARNINGS
+              _REENTRANT
+              QT_STATIC
+              QT_STATICPLUGIN
+              QT_CORE_LIB
+              QT_GUI_LIB
+              CRL_USE_WINAPI
+              AL_LIBTYPE_STATIC
+              XXH_INLINE_ALL
+              WEBRTC_WIN
+              WEBRTC_ENABLE_PROTOBUF=0
+              WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE
+              WEBRTC_LIBRARY_IMPL
+              WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS=1
+              ABSL_ALLOCATOR_NOTHROW=1
+              RTC_ENABLE_H265
+              RTC_ENABLE_VP9
+              RTC_ENABLE_WIN_WGC
+              HAVE_SCTP
+              WEBRTC_USE_H264
+              WEBRTC_USE_BUILTIN_ISAC_FLOAT
+              WEBRTC_HAVE_DCSCTP
+              WEBRTC_HAVE_SCTP
+          )
+
+          target_compile_options(beegram_windows_adm PRIVATE
+              /utf-8
+              /EHsc
+              /bigobj
+              /Zc:__cplusplus
+              /permissive-
+          )
+          '@ | Set-Content "$source/CMakeLists.txt" -Encoding ASCII
+
+      - name: Configure original audio adapter
+        run: |
+          cmake -S TBuild/tdesktop/bee-adm `
+              -B TBuild/bee-adm-build `
+              -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Audio adapter configuration failed"
+          }
+
+      - name: Compile original audio adapter
+        run: |
+          cmake --build TBuild/bee-adm-build `
+              --target beegram_windows_adm `
+              --parallel 2
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Audio adapter compilation failed"
+          }
+
+      - name: Verify compiled audio adapter
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $library = "TBuild/bee-adm-build/beegram_windows_adm.lib"
+
+          if (!(Test-Path $library -PathType Leaf)) {
+              throw "Audio adapter library not found"
+          }
+
+          if ((Get-Item $library).Length -eq 0) {
+              throw "Empty audio adapter library"
+          }
+
+          $machine = dumpbin /headers $library |
+              Select-String "8664 machine" |
+              Select-Object -First 1
+
+          if (!$machine) {
+              throw "Audio adapter architecture verification failed"
+          }
+
+          Write-Host "LIBRARY SIZE: $((Get-Item $library).Length)"
+          Write-Host "WINDOWS AUDIO ADAPTER BUILD OK"
+
+      - name: Save Windows audio adapter
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-adm-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: TBuild/bee-adm-build/beegram_windows_adm.lib
