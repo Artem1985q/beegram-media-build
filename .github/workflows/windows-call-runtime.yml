@@ -332,6 +332,9 @@ jobs:
           $source = "TBuild/tdesktop/bee-engine"
 
           @'
+          #include <winsock2.h>
+          #pragma comment(lib, "Ws2_32.lib")
+          
           #ifndef NOMINMAX
           #define NOMINMAX
           #endif
@@ -925,6 +928,53 @@ jobs:
           }
           
           int main(int argc, char *argv[]) {
+              const SOCKET beeSocketProbe =
+                  ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+          
+              if (beeSocketProbe == INVALID_SOCKET) {
+                  std::cout << "BEE_CALL WINSOCK BEFORE: "
+                            << WSAGetLastError() << std::endl;
+              } else {
+                  ::closesocket(beeSocketProbe);
+                  std::cout << "BEE_CALL WINSOCK BEFORE: OK"
+                            << std::endl;
+              }
+          
+              struct BeeWinsockRuntime {
+                  WSADATA data{};
+                  int result = WSAStartup(MAKEWORD(2, 2), &data);
+          
+                  ~BeeWinsockRuntime() {
+                      if (result == 0) {
+                          WSACleanup();
+                      }
+                  }
+              };
+          
+              static BeeWinsockRuntime beeWinsock;
+          
+              if (beeWinsock.result != 0) {
+                  std::cerr << "WINSOCK INIT FAILED: "
+                            << beeWinsock.result << std::endl;
+                  return 39;
+              }
+          
+              std::cout << "BEE_CALL WINSOCK READY" << std::endl;
+          
+              const SOCKET beeSocketCheck =
+                  ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+          
+              if (beeSocketCheck == INVALID_SOCKET) {
+                  std::cerr << "UDP SOCKET FAILED: "
+                            << WSAGetLastError() << std::endl;
+                  return 40;
+              }
+          
+              ::closesocket(beeSocketCheck);
+          
+              std::cout << "BEE_CALL UDP SOCKET TEST OK"
+                        << std::endl;
+          
               QCoreApplication app(argc, argv);
           
               std::cout
