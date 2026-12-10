@@ -1,0 +1,445 @@
+name: BEEGRAM Windows TURN
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - name: Build and verify TURN
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'beegram-turn'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'beegram-turn-dist'
+          New-Item -ItemType Directory -Path $work,$out -Force | Out-Null
+          Set-Location $work
+
+          @'
+          module beegram.local/turnserver
+
+          go 1.26
+
+          require github.com/pion/turn/v4 v4.1.4
+          '@ | Set-Content -Encoding utf8 go.mod
+
+          @'
+          package main
+
+          import (
+              "bytes"
+              "crypto/rand"
+              "encoding/hex"
+              "errors"
+              "flag"
+              "fmt"
+              "log"
+              "net"
+              "os"
+              "os/signal"
+              "strconv"
+              "strings"
+              "time"
+
+              "github.com/pion/stun/v3"
+              "github.com/pion/turn/v4"
+          )
+
+          const realm = "beegram-local"
+          const minRelay = 50000
+          const maxRelay = 50063
+
+          type boundedRelay struct {
+              *turn.RelayAddressGeneratorPortRange
+          }
+
+          func (r *boundedRelay) AllocatePacketConn(network string, port int) (net.PacketConn, net.Addr, error) {
+              if port != 0 && (port < minRelay || port > maxRelay) {
+                  return nil, nil, errors.New("relay port outside allowed range")
+              }
+              return r.RelayAddressGeneratorPortRange.AllocatePacketConn(network, port)
+          }
+
+          func generator(ip net.IP) *boundedRelay {
+              return &boundedRelay{&turn.RelayAddressGeneratorPortRange{
+                  RelayAddress: ip, Address: ip.String(),
+                  MinPort: minRelay, MaxPort: maxRelay, MaxRetries: 64,
+              }}
+          }
+
+          func localIP(s string) net.IP {
+              ip := net.ParseIP(strings.TrimSpace(s)).To4()
+              if ip == nil || !(ip.IsPrivate() || ip.IsLoopback()) {
+                  return nil
+              }
+              return ip
+          }
+
+          func start(ip net.IP, port int, user, password string, peers map[string]bool) (*turn.Server, string, error) {
+              udp, err := net.ListenPacket("udp4", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+              if err != nil {
+                  return nil, "", err
+              }
+
+              addr := udp.LocalAddr().String()
+              tcp, err := net.Listen("tcp4", addr)
+              if err != nil {
+                  udp.Close()
+                  return nil, "", err
+              }
+
+              key := turn.GenerateAuthKey(user, realm, password)
+
+              permit := func(_ net.Addr, peer net.IP) bool {
+                  return peers[peer.String()]
+              }
+
+              s, err := turn.NewServer(turn.ServerConfig{
+                  Realm: realm,
+
+                  AuthHandler: func(u, r string, _ net.Addr) ([]byte, bool) {
+                      if u != user || r != realm {
+                          return nil, false
+                      }
+                      return key, true
+                  },
+
+                  PacketConnConfigs: []turn.PacketConnConfig{{
+                      PacketConn: udp,
+                      RelayAddressGenerator: generator(ip),
+                      PermissionHandler: permit,
+                  }},
+
+                  ListenerConfigs: []turn.ListenerConfig{{
+                      Listener: tcp,
+                      RelayAddressGenerator: generator(ip),
+                      PermissionHandler: permit,
+                  }},
+              })
+
+              if err != nil {
+                  udp.Close()
+                  tcp.Close()
+                  return nil, "", err
+              }
+
+              return s, addr, nil
+          }
+
+          func probe(addr, transport, user, password string, reject bool) error {
+              var conn net.PacketConn
+              var err error
+
+              if transport == "tcp" {
+                  c, e := net.DialTimeout("tcp4", addr, 5*time.Second)
+                  if e != nil {
+                      return e
+                  }
+                  conn = turn.NewSTUNConn(c)
+              } else {
+                  conn, err = net.ListenPacket("udp4", "127.0.0.1:0")
+                  if err != nil {
+                      return err
+                  }
+              }
+
+              defer conn.Close()
+
+              c, err := turn.NewClient(&turn.ClientConfig{
+                  Conn: conn,
+                  TURNServerAddr: addr,
+                  Username: user,
+                  Password: password,
+                  RTO: 100 * time.Millisecond,
+              })
+
+              if err != nil {
+                  return err
+              }
+
+              defer c.Close()
+
+              if err = c.Listen(); err != nil {
+                  return err
+              }
+
+              relay, err := c.Allocate()
+
+              if reject {
+                  if err == nil {
+                      relay.Close()
+                      return errors.New("invalid credentials accepted")
+                  }
+
+                  var denied *stun.TurnError
+                  if !errors.As(err, &denied) || denied.ErrorCodeAttr.Code != stun.CodeBadRequest {
+                      return fmt.Errorf("unexpected auth response: %w", err)
+                  }
+
+                  return nil
+              }
+
+              if err != nil {
+                  return err
+              }
+
+              defer relay.Close()
+
+              blocked := &net.UDPAddr{
+                  IP: net.ParseIP("192.0.2.1"),
+                  Port: 9,
+              }
+
+              var denied *stun.TurnError
+              if err = c.CreatePermission(blocked); !errors.As(err, &denied) {
+                  return errors.New("peer allowlist test failed")
+              }
+
+              a, ok := relay.LocalAddr().(*net.UDPAddr)
+              if !ok || a.Port < minRelay || a.Port > maxRelay || !a.IP.IsLoopback() {
+                  return errors.New("invalid relay address")
+              }
+
+              peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+              if err != nil {
+                  return err
+              }
+
+              defer peer.Close()
+
+              deadline := time.Now().Add(5 * time.Second)
+
+              if err = peer.SetDeadline(deadline); err != nil {
+                  return err
+              }
+
+              if err = relay.SetDeadline(deadline); err != nil {
+                  return err
+              }
+
+              payload := []byte("BEEGRAM TURN PROBE")
+
+              if _, err = relay.WriteTo(payload, peer.LocalAddr()); err != nil {
+                  return err
+              }
+
+              buf := make([]byte, 256)
+
+              n, from, err := peer.ReadFrom(buf)
+              if err != nil {
+                  return err
+              }
+
+              if !bytes.Equal(buf[:n], payload) || from.String() != a.String() {
+                  return errors.New("relay outbound mismatch")
+              }
+
+              if _, err = peer.WriteTo(payload, from); err != nil {
+                  return err
+              }
+
+              n, from, err = relay.ReadFrom(buf)
+              if err != nil {
+                  return err
+              }
+
+              if !bytes.Equal(buf[:n], payload) || from.String() != peer.LocalAddr().String() {
+                  return errors.New("relay inbound mismatch")
+              }
+
+              return nil
+          }
+
+          func selfTest() error {
+              var secret [32]byte
+
+              if _, err := rand.Read(secret[:]); err != nil {
+                  return err
+              }
+
+              password := hex.EncodeToString(secret[:])
+
+              s, addr, err := start(
+                  net.ParseIP("127.0.0.1").To4(),
+                  0,
+                  "test",
+                  password,
+                  map[string]bool{"127.0.0.1": true},
+              )
+
+              if err != nil {
+                  return err
+              }
+
+              defer s.Close()
+
+              for _, transport := range []string{"udp", "tcp"} {
+                  if err = probe(addr, transport, "test", password, false); err != nil {
+                      return fmt.Errorf("%s relay: %w", transport, err)
+                  }
+
+                  if err = probe(addr, transport, "test", password+"x", true); err != nil {
+                      return fmt.Errorf("%s auth: %w", transport, err)
+                  }
+
+                  if err = probe(addr, transport, "unknown", password, true); err != nil {
+                      return fmt.Errorf("%s unknown user: %w", transport, err)
+                  }
+
+                  log.Printf("%s RELAY AND AUTH TEST OK", strings.ToUpper(transport))
+              }
+
+              return nil
+          }
+
+          func main() {
+              test := flag.Bool("self-test", false, "Run isolated loopback tests")
+              bind := flag.String("bind", "", "Explicit local IPv4 address")
+              port := flag.Int("port", 3478, "TURN UDP and TCP port")
+              user := flag.String("user", "beegram-dev", "TURN username")
+              allow := flag.String("peers", "", "Comma-separated allowed IPv4 peers")
+
+              flag.Parse()
+
+              if *test {
+                  if err := selfTest(); err != nil {
+                      log.Fatal(err)
+                  }
+
+                  fmt.Println("BEEGRAM TURN SELF TEST OK")
+                  return
+              }
+
+              ip := localIP(*bind)
+              password := os.Getenv("BEE_TURN_PASSWORD")
+              raw, err := hex.DecodeString(password)
+
+              if ip == nil || *port < 1024 || *port > 65535 ||
+                  (*port >= minRelay && *port <= maxRelay) ||
+                  strings.TrimSpace(*user) == "" ||
+                  err != nil || len(raw) != 32 {
+                  log.Fatal("Explicit local bind, valid port, username and 32-byte hex password required")
+              }
+
+              peers := make(map[string]bool)
+
+              for _, value := range strings.Split(*allow, ",") {
+                  p := localIP(value)
+
+                  if p == nil || p.IsLoopback() != ip.IsLoopback() {
+                      log.Fatal("Invalid allowed peer address")
+                  }
+
+                  peers[p.String()] = true
+              }
+
+              s, addr, err := start(ip, *port, *user, password, peers)
+
+              if err != nil {
+                  log.Fatal(err)
+              }
+
+              defer s.Close()
+
+              log.Printf(
+                  "BEEGRAM TURN READY %s UDP/TCP, relay UDP %d-%d",
+                  addr,
+                  minRelay,
+                  maxRelay,
+              )
+
+              stop := make(chan os.Signal, 1)
+              signal.Notify(stop, os.Interrupt)
+              defer signal.Stop(stop)
+
+              ticker := time.NewTicker(10 * time.Second)
+              defer ticker.Stop()
+
+              for {
+                  select {
+                  case <-stop:
+                      return
+
+                  case <-ticker.C:
+                      log.Printf("ACTIVE ALLOCATIONS: %d", s.AllocationCount())
+                  }
+              }
+          }
+          '@ | Set-Content -Encoding utf8 main.go
+
+          go version
+          if ($LASTEXITCODE -ne 0) { throw 'Go unavailable' }
+
+          go mod tidy
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency resolution failed' }
+
+          go mod download all
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency download failed' }
+
+          go mod verify
+          if ($LASTEXITCODE -ne 0) { throw 'Module verification failed' }
+
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Go vet failed' }
+
+          go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$out\beegram-turn.exe" .
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+
+          & "$out\beegram-turn.exe" -self-test
+          if ($LASTEXITCODE -ne 0) { throw 'TURN self-test failed' }
+
+          Copy-Item -Path main.go,go.mod,go.sum -Destination $out
+
+          go version -m "$out\beegram-turn.exe" | Set-Content -Encoding utf8 "$out\BUILD-INFO.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Build info failed' }
+
+          $modules = @(go list -m -f '{{if .Dir}}{{.Path}}|{{.Dir}}{{end}}' all)
+          if ($LASTEXITCODE -ne 0) { throw 'Module inventory failed' }
+
+          foreach ($line in $modules) {
+            if (!$line -or $line.StartsWith('beegram.local/')) {
+              continue
+            }
+
+            $parts = $line.Split('|',2)
+            $dir = Join-Path "$out\licenses" ($parts[0] -replace '/', '_')
+
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+            Get-ChildItem -LiteralPath $parts[1] -File |
+              Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|PATENTS)' } |
+              Copy-Item -Destination $dir
+          }
+
+          $hash = (Get-FileHash "$out\beegram-turn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          "$hash  beegram-turn.exe" | Set-Content -Encoding ascii "$out\SHA256.txt"
+
+          Write-Host 'BEEGRAM WINDOWS TURN BUILD OK'
+
+      - name: Upload verified server
+        uses: actions/upload-artifact@v4
+        with:
+          name: beegram-windows-turn-x64
+          path: beegram-turn-dist/
+          if-no-files-found: error
+          retention-days: 7
