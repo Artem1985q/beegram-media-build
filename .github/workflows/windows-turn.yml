@@ -209,17 +209,33 @@ jobs:
                   Port: 9,
               }
 
-              var denied *stun.TurnError
-              if err = c.CreatePermission(blocked); !errors.As(err, &denied) {
-                  return errors.New("peer allowlist test failed")
+              want := stun.NewType(
+                  stun.MethodCreatePermission,
+                  stun.ClassErrorResponse,
+              ).String()
+
+              if err = c.CreatePermission(blocked); err == nil {
+                  return errors.New("forbidden peer was accepted")
+              } else if err.Error() != want {
+                  return fmt.Errorf("unexpected permission response: %w", err)
               }
 
+              if _, err = relay.WriteTo([]byte("BLOCKED PROBE"), blocked); err == nil {
+                  return errors.New("forbidden relay write accepted")
+              } else if err.Error() != want {
+                  return fmt.Errorf("unexpected relay rejection: %w", err)
+              }
+
+              log.Println("PEER ALLOWLIST TEST OK")
+
               a, ok := relay.LocalAddr().(*net.UDPAddr)
+
               if !ok || a.Port < minRelay || a.Port > maxRelay || !a.IP.IsLoopback() {
                   return errors.New("invalid relay address")
               }
 
               peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+
               if err != nil {
                   return err
               }
@@ -245,6 +261,7 @@ jobs:
               buf := make([]byte, 256)
 
               n, from, err := peer.ReadFrom(buf)
+
               if err != nil {
                   return err
               }
@@ -258,6 +275,7 @@ jobs:
               }
 
               n, from, err = relay.ReadFrom(buf)
+
               if err != nil {
                   return err
               }
