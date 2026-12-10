@@ -43,6 +43,26 @@ jobs:
             TMessagesProj/jni/third_party/sframe \
             TMessagesProj/jni/td
 
+      - name: Fix standard TURN TCP in Android JNI
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("telegram/TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp")
+
+          source = p.read_text(encoding="utf-8")
+
+          old = '            rtcServer.isTurn = endpointObject.getBooleanField("turn");\n'
+
+          new = old + '            rtcServer.isTcp = endpointObject.getBooleanField("tcp");\n'
+
+          if source.count(old) != 1 or new in source:
+              raise SystemExit("UNEXPECTED JNI SOURCE")
+
+          p.write_text(source.replace(old, new, 1), encoding="utf-8")
+
+          print("BEEGRAM JNI TURN TCP FIX APPLIED")
+          PY
       - name: Prepare NDK
         run: |
           curl -fL --retry 3 https://dl.google.com/android/repository/android-ndk-r27c-linux.zip -o /tmp/ndk.zip
